@@ -1,0 +1,171 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "json"
+require "optparse"
+require_relative "../lib/the_face_report"
+
+options = {
+  json: false,
+  category: "all",
+  symmetry: false,
+  jawline: "in_between",
+  face_length: nil,
+  forehead: nil,
+  jaw_width: nil,
+  jawline_idx: nil,
+  length: nil,
+  cheekbone: nil,
+  forehead_w: nil,
+  jaw_w: nil,
+  thirds: nil
+}
+
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: the-face-report [classify|guide|ratios|stats] [args] [options]"
+  opts.on("--face-length N", Integer, "Question 1 index (0, 1, or 2)") { |v| options[:face_length] = v }
+  opts.on("--forehead N", Float, "Question 2 index (0..2) or forehead width for ratios") { |v| options[:forehead] = v; options[:forehead_w] = v }
+  opts.on("--jaw-width N", Integer, "Question 3 index (0, 1, or 2)") { |v| options[:jaw_width] = v }
+  opts.on("--jawline VAL", "Question 4 index (0..2) or rounded|in_between|angular") { |v| options[:jawline] = v }
+  opts.on("--length N", Float, "Face length measurement (for ratios)") { |v| options[:length] = v }
+  opts.on("--cheekbone N", Float, "Cheekbone width measurement (for ratios)") { |v| options[:cheekbone] = v }
+  opts.on("--jaw N", Float, "Jaw width measurement (for ratios)") { |v| options[:jaw_w] = v }
+  opts.on("--thirds U,M,L", "Upper,middle,lower thirds measurements") { |v| options[:thirds] = v }
+  opts.on("--category CAT", "Guide category: all|eyewear|hairstyles|beards") { |v| options[:category] = v }
+  opts.on("--symmetry", "Include symmetry score bands in stats output") { options[:symmetry] = true }
+  opts.on("--json", "Output JSON") { options[:json] = true }
+  opts.on("-v", "--version", "Print version") { puts TheFaceReport::VERSION; exit 0 }
+  opts.on("-h", "--help", "Show help") { puts opts; exit 0 }
+end
+
+parser.parse!(ARGV)
+command = ARGV.shift || "stats"
+
+case command
+when "classify"
+  key = ARGV.shift
+  result = if key
+             TheFaceReport::Guide.classify_key(key)
+           elsif !options[:face_length].nil? && !options[:forehead].nil? && !options[:jaw_width].nil?
+             TheFaceReport::Guide.classify(
+               face_length: options[:face_length],
+               forehead: options[:forehead].to_i,
+               jaw_width: options[:jaw_width],
+               jawline: options[:jawline].to_i
+             )
+           else
+             warn "Provide a 4-digit key (e.g. classify 1110) or --face-length --forehead --jaw-width --jawline"
+             exit 1
+           end
+
+  if options[:json]
+    puts JSON.pretty_generate(result)
+  else
+    primary = result[:primary]
+    secondary = result[:secondary]
+    headline = secondary ? "#{primary['label']} (borderline #{secondary['label']})" : primary["label"]
+    puts "Key #{result[:key]} -> #{headline}"
+    puts "Overview: #{primary['description']}"
+    puts "Best eyewear: #{primary['eyewear']['best'].join(', ')}"
+    puts "Avoid eyewear: #{primary['eyewear']['avoid'].join(', ')}"
+    puts "Guide: #{primary['guides']['eyewear']}"
+  end
+
+when "guide"
+  shape = ARGV.shift
+  if shape.nil? || shape.strip.empty?
+    warn "Usage: the-face-report guide <oval|round|square|heart|diamond|oblong> [--category eyewear|hairstyles|beards|all]"
+    exit 1
+  end
+
+  guide = TheFaceReport::Guide.lookup(shape)
+  if guide.nil?
+    warn "Unknown shape: #{shape}. Valid shapes: #{TheFaceReport::Guide::SHAPES.join(', ')}"
+    exit 1
+  end
+
+  cat = options[:category].to_s.strip.downcase
+  if options[:json]
+    payload = cat == "all" ? guide : { shape: guide["shape"], label: guide["label"], cat => guide[cat] }
+    puts JSON.pretty_generate(payload)
+  else
+    puts "#{guide['label']} Face Shape (#{guide['share']['percent']}% of 2,048,842 analyses)"
+    puts guide["description"]
+    if cat == "all" || cat == "eyewear"
+      puts "\nEyewear — Best: #{guide['eyewear']['best'].join(', ')}"
+      puts "Eyewear — Avoid: #{guide['eyewear']['avoid'].join(', ')}"
+      puts "Why: #{guide['eyewear']['why']}"
+    end
+    if cat == "all" || cat == "hairstyles"
+      puts "\nHairstyles Principle: #{guide['hairstyles']['principle']}"
+      puts "Women: #{guide['hairstyles']['women'].map { |h| h['name'] }.join('; ')}"
+      puts "Men: #{guide['hairstyles']['men'].map { |h| h['name'] }.join('; ')}"
+    end
+    if cat == "all" || cat == "beards"
+      puts "\nBeard Goal: #{guide['beards']['goal']}"
+      puts "Best Beards: #{guide['beards']['best'].map { |b| b['name'] }.join('; ')}"
+      puts "Avoid Beards: #{guide['beards']['avoid']}"
+    end
+    puts "\nFull Guide: #{guide['guides']['eyewear']}"
+  end
+
+when "ratios"
+  if options[:length].nil? || options[:cheekbone].nil? || options[:forehead_w].nil? || options[:jaw_w].nil?
+    warn "Usage: the-face-report ratios --length 19.0 --cheekbone 14.5 --forehead 13.4 --jaw 12.0 [--jawline in_between]"
+    exit 1
+  end
+
+  res = TheFaceReport::Proportions.suggest_shape(
+    face_length: options[:length],
+    cheekbone_width: options[:cheekbone],
+    forehead_width: options[:forehead_w],
+    jaw_width: options[:jaw_w],
+    jawline: options[:jawline]
+  )
+
+  if options[:thirds]
+    parts = options[:thirds].split(",").map(&:to_f)
+    if parts.length == 3
+      res = res.merge(facial_thirds: TheFaceReport::Proportions.facial_thirds(upper: parts[0], middle: parts[1], lower: parts[2]))
+    end
+  end
+
+  if options[:json]
+    puts JSON.pretty_generate(res)
+  else
+    r = res[:ratios]
+    puts "Length / Cheekbone Width:  #{r[:length_to_width]}"
+    puts "Forehead / Cheekbone:      #{r[:forehead_to_cheekbone]}"
+    puts "Jaw / Cheekbone:           #{r[:jaw_to_cheekbone]}"
+    puts "Forehead / Jaw:            #{r[:forehead_to_jaw]}"
+    puts "Widest Zone:               #{r[:widest_zone]}"
+    puts "Suggested Shape:           #{res[:primary]['label']} (key #{res[:key]})"
+    if res[:facial_thirds]
+      t = res[:facial_thirds]
+      puts "Facial Thirds:             Upper #{t[:upper_pct]}% | Middle #{t[:middle_pct]}% | Lower #{t[:lower_pct]}%"
+    end
+  end
+
+when "stats"
+  summary = TheFaceReport::Dataset.summary
+  if options[:json]
+    puts JSON.pretty_generate(summary)
+  else
+    puts "The Face Report Benchmark (#{summary[:range_label]}, n = #{summary[:total_analyses]} analyses)"
+    puts "DOI: #{summary[:doi]} | License: #{summary[:license]}"
+    summary[:shapes].each do |row|
+      puts format("  %-9s %9d  (%4.1f%%)", row[:label], row[:analyses], row[:share_percent])
+    end
+    if options[:symmetry]
+      puts "\nSymmetry Score Bands (n = #{summary[:total_symmetry_analyses]} analyses):"
+      summary[:symmetry_bands].each do |band|
+        puts format("  %-10s %8d  (%4.1f%%)", band[:band], band[:analyses], band[:share_percent])
+      end
+    end
+    puts "\nSource: #{summary[:source_url]}"
+  end
+
+else
+  warn "Unknown command: #{command}. Use classify, guide, ratios, or stats."
+  exit 1
+end
